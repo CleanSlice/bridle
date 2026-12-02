@@ -49,8 +49,35 @@ export interface IBridleClientOptions {
   capabilities?: string[]
 }
 
-type EventName = 'open' | 'close' | 'error' | 'typing' | 'message' | 'stream' | 'stream_end' | 'welcome'
+type EventName =
+  | 'open'
+  | 'close'
+  | 'error'
+  | 'typing'
+  | 'message'
+  | 'stream'
+  | 'stream_end'
+  | 'welcome'
+  | 'reconnecting'
 type Listener<T = unknown> = (payload: T) => void
+
+/** What `reconnecting` carries: the client lost the hub and will try again. */
+export interface IBridleReconnecting {
+  /** Reconnect attempts that have failed since the hub last welcomed this client. */
+  failedAttempts: number
+  /** How long until the next attempt. */
+  delayMs: number
+}
+
+/**
+ * How long the client waits before each reconnect attempt after losing the
+ * hub: 5 s, 10 s, 20 s, then every 30 s for as long as it takes. It never
+ * gives up; a UI may offer a page reload once `REFRESH_AFTER_FAILED_ATTEMPTS`
+ * attempts have failed.
+ */
+export const RECONNECT_DELAYS_MS = [5_000, 10_000, 20_000]
+export const RECONNECT_STEADY_MS = 30_000
+export const REFRESH_AFTER_FAILED_ATTEMPTS = RECONNECT_DELAYS_MS.length
 
 /**
  * At most one forced renewal per this window. A token renewed a moment ago
@@ -109,6 +136,13 @@ export class BridleClient {
   private lastForcedRefreshAt = Number.NEGATIVE_INFINITY
   /** Renewal to reconnect with once the hub has dropped the rejected socket. */
   private pendingReconnect: Promise<string> | null = null
+  /** Reconnect attempts that failed since the last `welcome`. */
+  private failedAttempts = 0
+  /** A scheduled attempt is in flight; its failure counts, the first loss does not. */
+  private attempting = false
+  private retryTimer: ReturnType<typeof setTimeout> | null = null
+  /** The hub refused the handshake for a reason no retry can fix. */
+  private fatal = false
 
   constructor(private opts: IBridleClientOptions) {
     if (opts.getToken) {
@@ -182,8 +216,10 @@ export class BridleClient {
       // socket.io try the second one: by default it gives up after the first.
       transports: ['websocket', 'polling'],
       tryAllTransports: true,
-      reconnection: true,
-      reconnectionDelay: 2000,
+      // Reconnecting is this client's job, not socket.io's: socket.io does not
+      // retry after the hub drops a socket (how a rejected token ends), and
+      // one schedule has to cover that and a lost network alike.
+      reconnection: false,
       // A callback, not an object: socket.io calls it on every (re)connect, so
       // each handshake asks for the current token instead of re-sending the
       // one the page started with.
@@ -200,23 +236,39 @@ export class BridleClient {
       },
     })
 
-    socket.on('connect', () => this.fire('open', undefined))
+    socket.on('connect', () => {
+      // A new handshake: whatever the hub said about the last one is void.
+      this.fatal = false
+      this.fire('open', undefined)
+    })
     socket.on('disconnect', (reason: string) => {
       this.fire('close', undefined)
-      // The hub rejects a token by emitting `bridle_error` and then dropping
-      // the socket itself, and socket.io never auto-reconnects after a
-      // server-side disconnect — so the renewed token needs a manual connect.
       const renewal = this.pendingReconnect
       this.pendingReconnect = null
-      if (!renewal || reason !== 'io server disconnect') return
-      renewal.then(
-        () => {
-          if (this.socket === socket) socket.connect()
-        },
-        (err: unknown) => this.fire('error', toError(err)),
-      )
+      // Asked for by this client (`disconnect()`, or the warning path below,
+      // which reconnects by itself).
+      if (reason === 'io client disconnect') return
+      // The hub rejects a token by emitting `bridle_error` and then dropping
+      // the socket itself. With a renewal under way, reconnect as soon as the
+      // new token is here instead of waiting for the schedule.
+      if (renewal && reason === 'io server disconnect') {
+        renewal.then(
+          () => {
+            if (this.socket === socket) socket.connect()
+          },
+          (err: unknown) => {
+            this.fire('error', toError(err))
+            this.retryLater(socket)
+          },
+        )
+        return
+      }
+      if (!this.fatal) this.retryLater(socket)
     })
-    socket.on('connect_error', (err: Error) => this.fire('error', err))
+    socket.on('connect_error', (err: Error) => {
+      this.fire('error', err)
+      this.retryLater(socket)
+    })
     socket.on(
       'bridle_error',
       (data: { code: string } & Record<string, unknown>) => {
@@ -228,6 +280,9 @@ export class BridleClient {
             return
           }
         }
+        // The hub drops the socket next; whether that is worth another try
+        // is decided here, where the reason is known.
+        this.fatal = !this.isRetryable(code)
         this.fire('error', new BridleAuthError(code ?? 'UNKNOWN', rest))
       },
     )
@@ -248,6 +303,11 @@ export class BridleClient {
     })
     socket.on('welcome', (data: { clientId: string }) => {
       this.clientId = data.clientId
+      // Only a welcome ends an outage: `connect` also fires for a handshake
+      // the hub is about to reject.
+      this.failedAttempts = 0
+      this.attempting = false
+      this.clearRetry()
       this.fire('welcome', data)
     })
     socket.on('typing', () => this.fire('typing', undefined))
@@ -273,11 +333,26 @@ export class BridleClient {
 
   disconnect(): void {
     this.pendingReconnect = null
+    this.clearRetry()
     this.socket?.disconnect()
     this.socket = null
     this.ownTokenSource?.dispose()
   }
 
+  /**
+   * Make the reconnect attempt that is waiting for its turn right now, e.g.
+   * when the browser reports the network is back. No-op when the client is
+   * connected, connecting, or was refused for good.
+   */
+  retryNow(): void {
+    const socket = this.socket
+    if (!socket || !this.retryTimer) return
+    this.clearRetry()
+    this.attempting = true
+    socket.connect()
+  }
+
+  on(event: 'reconnecting', handler: (state: IBridleReconnecting) => void): void
   on(event: 'open' | 'close' | 'typing', handler: () => void): void
   on(event: 'error', handler: (error: Error) => void): void
   on(event: 'welcome', handler: (data: { clientId: string }) => void): void
@@ -311,6 +386,40 @@ export class BridleClient {
     // unhandled rejection in the meantime.
     renewal.catch(() => undefined)
     return renewal
+  }
+
+  /**
+   * A rejection another handshake may get past: a token the hub no longer
+   * accepts (the host may hand over a new one, the provider may recover), or
+   * no token at all when a provider exists and merely failed this time.
+   * Anything else is how the embed is set up, and stays refused.
+   */
+  private isRetryable(code: string | undefined): boolean {
+    return isTokenRejection(code) || (code === 'MISSING_TOKEN' && this.renewable)
+  }
+
+  /** The hub is out of reach or turned this client away: try again on schedule. */
+  private retryLater(socket: Socket): void {
+    if (this.socket !== socket || this.retryTimer) return
+    // The loss that starts an outage is not a failed attempt; every scheduled
+    // attempt that ends up here again is.
+    if (this.attempting) {
+      this.attempting = false
+      this.failedAttempts++
+    }
+    const delayMs = RECONNECT_DELAYS_MS[this.failedAttempts] ?? RECONNECT_STEADY_MS
+    this.fire('reconnecting', { failedAttempts: this.failedAttempts, delayMs })
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null
+      if (this.socket !== socket) return
+      this.attempting = true
+      socket.connect()
+    }, delayMs)
+  }
+
+  private clearRetry(): void {
+    if (this.retryTimer) clearTimeout(this.retryTimer)
+    this.retryTimer = null
   }
 
   private fire<T>(event: EventName, payload: T): void {

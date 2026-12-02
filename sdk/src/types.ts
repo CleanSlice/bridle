@@ -268,16 +268,22 @@ export interface IBridleInitOptions {
    * drop the reasoning entirely and show answers only.
    */
   thinkingLabel?: string
-  /** Banner text when the session expired and could not be renewed. Default: "Your session has expired." */
-  sessionExpiredLabel?: string
-  /** Banner button that gets a new token and reconnects. Default: "Reconnect". */
-  reconnectLabel?: string
-  /** Banner button shown for a static token, which only a reload can replace. Default: "Reload the page". */
-  reloadLabel?: string
   /**
-   * Banner text when the hub cannot be reached at all. Default:
-   * "There is an issue connecting to the service. Please refresh the page."
+   * Text of the grey strip shown while the widget reconnects: after a lost
+   * network, a hub restart or a session that has to be renewed. Default:
+   * "Reconnecting…".
    */
+  reconnectingLabel?: string
+  /**
+   * Button that reloads the page. It joins the strip once three reconnect
+   * attempts have failed. Default: "Refresh".
+   */
+  reloadLabel?: string
+  /** @deprecated Ignored since 0.17.0: an expired session reconnects under `reconnectingLabel`. */
+  sessionExpiredLabel?: string
+  /** @deprecated Ignored since 0.17.0: reconnecting is automatic, there is no button for it. */
+  reconnectLabel?: string
+  /** @deprecated Ignored since 0.17.0: replaced by `reconnectingLabel`. */
   connectionErrorLabel?: string
   /** Hooks for headless side effects in addition to the UI. */
   onReady?: () => void

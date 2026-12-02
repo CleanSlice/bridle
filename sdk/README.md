@@ -74,8 +74,9 @@ init({
 The provider is called for the first token, ~60 s before each token's `exp`,
 and after the hub rejects a token (`TOKEN_EXPIRED` / `INVALID_TOKEN`, HTTP
 `401`) — then the widget reconnects or retries once, keeping the conversation.
-If that fails too, the visitor sees "Your session has expired" with a
-**Reconnect** button instead of a raw error code.
+If that fails too, the widget keeps trying on its reconnect schedule (5 s, 10 s,
+20 s, then every 30 s) behind a grey "Reconnecting…" strip, which offers
+**Refresh** after three failed attempts. No raw error code reaches the visitor.
 
 With a static string token the widget cannot renew: it fires `onTokenExpired`
 (`token-expired` on the element), and `chat.setToken(newJwt)` reconnects.

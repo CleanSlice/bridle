@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.17.0
+
+The chat reconnects by itself, the way a messenger does (RANCH-10).
+
+Before: a lost connection showed a red banner ("There is an issue connecting
+to the service…" or "Your session has expired.") with buttons to press.
+
+### Integrator-facing
+
+- **Automatic reconnect.** After losing the hub the widget tries again 5 s
+  later, then after 10 s, then after 20 s, then every 30 s, and never gives
+  up. When the browser reports the network is back it tries at once.
+- **Grey strip instead of a red banner.** While it reconnects the widget shows
+  "Reconnecting…" (`reconnectingLabel` / `data-reconnecting-label`). After
+  three failed attempts the strip offers **Refresh** (`reloadLabel` /
+  `data-reload-label`, default was "Reload the page"), which reloads the page;
+  the attempts go on underneath.
+- **"Your session has expired" is gone.** A token the hub no longer accepts
+  follows the same path. `onTokenExpired` / `token-expired` still fires for a
+  static token, once per outage.
+- **Still red:** refusals that are about how the embed is set up, which no
+  retry fixes (origin not whitelisted, missing agent id, no token for a
+  private agent).
+- **Ignored options:** `sessionExpiredLabel`, `reconnectLabel`,
+  `connectionErrorLabel` and their `data-*` attributes. They are still
+  accepted, so nothing has to be removed in a hurry.
+
+### Headless client
+
+- New `reconnecting` event (`{ failedAttempts, delayMs }`) and
+  `client.retryNow()`. The schedule is exported as `RECONNECT_DELAYS_MS`,
+  `RECONNECT_STEADY_MS` and `REFRESH_AFTER_FAILED_ATTEMPTS`.
+- The client schedules reconnects itself; socket.io's own reconnection is off.
+  A rejected token that could not be renewed is now retried on the schedule
+  instead of leaving the client refused.
+
 ## 0.16.0
 
 A visitor whose network blocks WebSockets can chat, and a connection that

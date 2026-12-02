@@ -39,7 +39,7 @@ describe('BridleClient token handling', () => {
 
     current = 'tok-2'
     sockets[0].drop()
-    await flush()
+    await vi.advanceTimersByTimeAsync(5_000)
 
     expect(sockets[0].handshakes.map((h) => h.token)).toEqual(['tok-1', 'tok-2'])
   })
@@ -80,14 +80,19 @@ describe('BridleClient token handling', () => {
     // The token dies and the provider keeps handing out a dead one.
     valid.delete('ok-1')
     sockets[0].drop()
+    await vi.advanceTimersByTimeAsync(5_000)
     await flush(30)
     expect(provider).toHaveBeenCalledTimes(2)
     // INVALID_TOKEN (the old token) was renewed silently; the renewed one is
     // rejected inside the 30 s window and reported.
     expect(log.errors).toEqual(['TOKEN_EXPIRED'])
 
-    vi.setSystemTime(NOW + 31_000)
-    sockets[0].connect()
+    // The schedule's own attempts at +15 s (inside the window, no renewal)
+    // and +35 s (outside it).
+    await vi.advanceTimersByTimeAsync(10_000)
+    await flush(30)
+    expect(provider).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(20_000)
     await flush(30)
     expect(provider).toHaveBeenCalledTimes(3)
   })
@@ -209,7 +214,7 @@ describe('BridleClient capabilities', () => {
     await client.connect()
     await flush()
     sockets[0].drop()
-    await flush()
+    await vi.advanceTimersByTimeAsync(5_000)
 
     expect(sockets[0].handshakes.map((h) => h.capabilities)).toEqual([
       ['streaming', 'files', 'ui'],
@@ -239,5 +244,108 @@ describe('BridleClient transports', () => {
 
     expect(errors).toHaveLength(1)
     expect(errors[0]).not.toBeInstanceOf(BridleAuthError)
+  })
+})
+
+describe('BridleClient reconnecting', () => {
+  function watch(opts: Partial<ConstructorParameters<typeof BridleClient>[0]> = {}) {
+    const started = startClient({ apiUrl: 'http://hub', agentId: 'a', ...opts })
+    const waits: { failedAttempts: number; delayMs: number }[] = []
+    started.client.on('reconnecting', (state) => waits.push(state))
+    return { ...started, waits }
+  }
+  const attempts = () => sockets[0].attempts
+
+  it('tries again after 5 s, 10 s and 20 s, then every 30 s, and never gives up', async () => {
+    hub.network = () => 'websocket error'
+    const { client, waits } = watch()
+    await client.connect()
+    await flush()
+    expect(attempts()).toBe(1)
+
+    for (const [wait, total] of [[5_000, 2], [10_000, 3], [20_000, 4], [30_000, 5], [30_000, 6]]) {
+      await vi.advanceTimersByTimeAsync(wait - 1)
+      expect(attempts()).toBe(total - 1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(attempts()).toBe(total)
+    }
+    expect(waits).toEqual([
+      { failedAttempts: 0, delayMs: 5_000 },
+      { failedAttempts: 1, delayMs: 10_000 },
+      { failedAttempts: 2, delayMs: 20_000 },
+      { failedAttempts: 3, delayMs: 30_000 },
+      { failedAttempts: 4, delayMs: 30_000 },
+      { failedAttempts: 5, delayMs: 30_000 },
+    ])
+  })
+
+  it('starts the schedule over once the hub has welcomed it again', async () => {
+    hub.check = () => null
+    const { client, log, waits } = watch()
+    await client.connect()
+    await flush()
+
+    hub.network = () => 'websocket error'
+    sockets[0].drop()
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(waits.at(-1)).toEqual({ failedAttempts: 2, delayMs: 20_000 })
+
+    hub.network = undefined
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(log.welcomes).toHaveLength(2)
+
+    sockets[0].drop()
+    expect(waits.at(-1)).toEqual({ failedAttempts: 0, delayMs: 5_000 })
+  })
+
+  it('keeps trying a static token the hub turned away', async () => {
+    const { client, log, waits } = watch({ token: 'stale' })
+    await client.connect()
+    await flush(30)
+    expect(waits).toEqual([{ failedAttempts: 0, delayMs: 5_000 }])
+
+    valid.add('stale')
+    await vi.advanceTimersByTimeAsync(5_000)
+    await flush(30)
+    expect(log.welcomes).toEqual(['visitor-of-stale'])
+  })
+
+  it('does not retry a refusal about how the embed is set up', async () => {
+    hub.check = () => 'ORIGIN_NOT_ALLOWED'
+    const { client, log, waits } = watch()
+    await client.connect()
+    await flush(30)
+    await vi.advanceTimersByTimeAsync(120_000)
+
+    expect(log.errors).toEqual(['ORIGIN_NOT_ALLOWED'])
+    expect(waits).toEqual([])
+    expect(attempts()).toBe(1)
+  })
+
+  it('retryNow makes the waiting attempt at once', async () => {
+    hub.check = () => null
+    hub.network = () => 'websocket error'
+    const { client, log } = watch()
+    await client.connect()
+    await flush()
+
+    hub.network = undefined
+    client.retryNow()
+    await flush()
+    expect(log.welcomes).toHaveLength(1)
+    // Nothing left waiting: no second attempt when the old timer would fire.
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(attempts()).toBe(2)
+  })
+
+  it('stops for good on disconnect()', async () => {
+    hub.network = () => 'websocket error'
+    const { client } = watch()
+    await client.connect()
+    await flush()
+
+    client.disconnect()
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(attempts()).toBe(1)
   })
 })

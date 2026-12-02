@@ -133,11 +133,21 @@ Handle both — agents may stream some responses and not others (e.g., quick can
 
 ## Reconnect behavior
 
-The underlying `socket.io-client` reconnects automatically on disconnect (network drop, sleep, hub restart), and every handshake asks for the current token.
+The client reconnects by itself after losing the hub (network drop, sleep, hub restart, a rejected token): 5 s after the loss, then 10 s, then 20 s, then every 30 s for as long as it takes. Every handshake asks for the current token. Each wait is announced with `reconnecting`, and `welcome` ends the outage:
 
-With a **function** `token` the client renews on its own: it caches the token until ~60 s before its `exp`, refreshes it then, and when the hub still rejects a token (`bridle_error` `TOKEN_EXPIRED` / `INVALID_TOKEN`, after which the hub drops the socket) it calls the function again and reconnects. A renewed token that is rejected again within 30 s is reported through `error` as a `BridleAuthError` — no retry loop.
+```ts
+client.on('reconnecting', ({ failedAttempts, delayMs }) => {
+  // failedAttempts: reconnect attempts that failed since the last welcome
+  showStrip(failedAttempts >= 3 ? 'offer a page reload' : 'reconnecting')
+})
+client.on('welcome', () => hideStrip())
+```
 
-With a **string** `token` nothing can be renewed: the rejection arrives as a `BridleAuthError` with `code: 'TOKEN_EXPIRED'` (or `'INVALID_TOKEN'`). Create a new client with a fresh token to continue.
+`client.retryNow()` makes the waiting attempt at once, e.g. on the browser's `online` event. A refusal that no retry can fix (`ORIGIN_NOT_ALLOWED`, `MISSING_AGENT_ID`, `MISSING_TOKEN` without a token function) is reported through `error` and not retried.
+
+With a **function** `token` the client renews on its own: it caches the token until ~60 s before its `exp`, refreshes it then, and when the hub still rejects a token (`bridle_error` `TOKEN_EXPIRED` / `INVALID_TOKEN`, after which the hub drops the socket) it calls the function again and reconnects. A renewed token that is rejected again within 30 s is reported through `error` as a `BridleAuthError`; the next try waits for the reconnect schedule instead of looping on your function.
+
+With a **string** `token` nothing can be renewed: the rejection arrives as a `BridleAuthError` with `code: 'TOKEN_EXPIRED'` (or `'INVALID_TOKEN'`). The client keeps retrying on the schedule; create a new client with a fresh token to continue.
 
 ## When to use headless vs the widget
 

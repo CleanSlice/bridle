@@ -49,10 +49,8 @@ const chat = init({
 | `onMessage` | `(msg: IBridleMessage) => void` | no | Fires on each completed agent message |
 | `onError` | `(err: Error) => void` | no | Fires on connection errors |
 | `onTokenExpired` | `() => void` | no | A static `token` was rejected and the widget cannot renew it — answer with `chat.setToken()` |
-| `sessionExpiredLabel` | string | no | Banner text when the session could not be renewed. Default: `Your session has expired.` |
-| `reconnectLabel` | string | no | Banner button. Default: `Reconnect` |
-| `reloadLabel` | string | no | Banner button for static tokens and connection failures. Default: `Reload the page` |
-| `connectionErrorLabel` | string | no | Banner text when the hub cannot be reached. Default: `There is an issue connecting to the service. Please refresh the page.` |
+| `reconnectingLabel` | string | no | Text of the grey strip shown while the widget reconnects. Default: `Reconnecting…` |
+| `reloadLabel` | string | no | Button that reloads the page; joins the strip after three failed reconnect attempts. Default: `Refresh` |
 
 \* `apiUrl` can be omitted if the SDK was loaded from the same origin as the hub. With the bundler, you usually pass it explicitly.
 
@@ -150,7 +148,7 @@ A long-lived browser JWT works around nothing: it still expires (and then breaks
 
 ### Static tokens
 
-A string token still works, but the widget cannot renew it. When the hub rejects it, the widget fires `onTokenExpired` (the `token-expired` event on the element) and shows "Your session has expired" with **Reconnect** (fires `onTokenExpired` again) and **Reload the page**. Push a new token from your page and the chat reconnects, keeping the conversation:
+A string token still works, but the widget cannot renew it. When the hub rejects it, the widget fires `onTokenExpired` (the `token-expired` event on the element) once per outage and shows the grey "Reconnecting…" strip, with **Refresh** after three failed attempts. Push a new token from your page and the chat reconnects, keeping the conversation:
 
 ```ts
 const chat = init({

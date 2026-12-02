@@ -61,28 +61,29 @@ describe('BridleChat with a token provider', () => {
 
     valid.delete('tok-1')
     sockets.at(-1)!.drop()
+    await vi.advanceTimersByTimeAsync(5_000)
     await settle()
 
     expect(sockets.at(-1)!.handshakes.map((h) => h.token)).toEqual(['tok-1', 'tok-1', 'tok-2'])
-    expect(chat.find('.bridle__banner--error').exists()).toBe(false)
+    expect(chat.find('.bridle__banner').exists()).toBe(false)
     expect(chat.text()).toContain('Turbo: 256 hp on premium')
     expect(onTokenExpired).not.toHaveBeenCalled()
   })
 
-  it('shows a friendly expired state with Reconnect when renewal fails, never a raw code', async () => {
+  it('reconnects on its own when renewal fails, with no expired-session banner and no raw code', async () => {
     const chat = mountChat({ tokenProvider: () => 'dead' })
     await settle()
 
-    const banner = chat.find('.bridle__banner--error')
-    expect(banner.text()).toContain('Your session has expired.')
-    expect(banner.text()).not.toContain('TOKEN_EXPIRED')
-    expect(banner.text()).toContain('Reconnect')
-    expect(banner.text()).not.toContain('Reload the page')
+    expect(chat.find('.bridle__banner--error').exists()).toBe(false)
+    const strip = chat.find('.bridle__banner--muted')
+    expect(strip.text()).toBe('Reconnecting…')
+    expect(chat.text()).not.toContain('Your session has expired')
+    expect(chat.text()).not.toContain('TOKEN_EXPIRED')
 
     valid.add('dead')
-    await banner.find('button').trigger('click')
+    await vi.advanceTimersByTimeAsync(5_000)
     await settle()
-    expect(chat.find('.bridle__banner--error').exists()).toBe(false)
+    expect(chat.find('.bridle__banner').exists()).toBe(false)
   })
 })
 
@@ -96,29 +97,31 @@ describe('BridleChat with a static token', () => {
 
     valid.delete('static-1')
     sockets.at(-1)!.drop()
+    await vi.advanceTimersByTimeAsync(5_000)
     await settle()
 
     expect(onTokenExpired).toHaveBeenCalledTimes(1)
-    const banner = chat.find('.bridle__banner--error')
-    expect(banner.text()).toContain('Your session has expired.')
-    expect(banner.text()).toContain('Reload the page')
+    expect(chat.find('.bridle__banner--error').exists()).toBe(false)
+    expect(chat.find('.bridle__banner--muted').text()).toContain('Reconnecting…')
 
     valid.add('static-2')
     await chat.setProps({ token: 'static-2' })
     await settle()
 
     expect(sockets.at(-1)!.handshakes.at(-1)!.token).toBe('static-2')
-    expect(chat.find('.bridle__banner--error').exists()).toBe(false)
+    expect(chat.find('.bridle__banner').exists()).toBe(false)
     expect(chat.text()).toContain('Hybrid: 219 hp combined')
   })
 
-  it('Reconnect asks the host again through token-expired', async () => {
-    const chat = mountChat({ token: 'stale' })
+  it('tells the host once per outage, however many attempts the outage takes', async () => {
+    mountChat({ token: 'stale' })
     await settle()
     expect(onTokenExpired).toHaveBeenCalledTimes(1)
 
-    await chat.find('.bridle__banner--error button').trigger('click')
-    expect(onTokenExpired).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(5_000 + 10_000 + 20_000)
+    await flush(30)
+    expect(sockets.at(-1)!.attempts).toBe(4)
+    expect(onTokenExpired).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -193,41 +196,93 @@ describe('BridleChat with pictures turned off', () => {
 })
 
 describe('BridleChat when the hub cannot be reached', () => {
-  it('says so in plain words with Reconnect and Reload, never the raw transport message', async () => {
+  it('shows a grey Reconnecting… strip, never a red banner or the raw transport message', async () => {
     valid.add('tok')
     hub.network = () => 'websocket error'
     const chat = mountChat({ token: 'tok' })
     await settle()
 
-    const banner = chat.find('.bridle__banner--error')
-    expect(banner.text()).toContain('There is an issue connecting to the service. Please refresh the page.')
-    expect(banner.text()).not.toContain('websocket error')
-    expect(banner.findAll('button').map((b) => b.text())).toEqual(['Reconnect', 'Reload the page'])
+    expect(chat.find('.bridle__banner--error').exists()).toBe(false)
+    const strip = chat.find('.bridle__banner--muted')
+    expect(strip.text()).toBe('Reconnecting…')
+    expect(strip.find('button').exists()).toBe(false)
+    expect(chat.text()).not.toContain('websocket error')
     expect(onTokenExpired).not.toHaveBeenCalled()
   })
 
-  it('Reconnect opens a new connection and clears the banner once the network is back', async () => {
+  it('offers Refresh after the third failed attempt, and keeps trying', async () => {
+    valid.add('tok')
+    hub.network = () => 'websocket error'
+    const chat = mountChat({ token: 'tok' })
+    await flush(30)
+    const strip = () => chat.find('.bridle__banner--muted')
+
+    // Attempts at +5 s and +15 s have failed: two, not yet three.
+    await vi.advanceTimersByTimeAsync(34_999)
+    expect(strip().text()).toBe('Reconnecting…')
+    expect(strip().find('button').exists()).toBe(false)
+
+    await vi.advanceTimersByTimeAsync(1)
+    await flush(10)
+    expect(strip().text()).toContain('Reconnecting…')
+    expect(strip().findAll('button').map((b) => b.text())).toEqual(['Refresh'])
+
+    const before = sockets.at(-1)!.attempts
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(sockets.at(-1)!.attempts).toBe(before + 1)
+  })
+
+  it('comes back without anybody pressing anything once the network is back', async () => {
     valid.add('tok')
     hub.network = () => 'websocket error'
     const chat = mountChat({ token: 'tok' })
     await settle()
-    const attempts = sockets.length
+    expect(chat.find('.bridle__banner--muted').exists()).toBe(true)
 
     hub.network = undefined
-    await chat.find('.bridle__banner--error button').trigger('click')
+    await vi.advanceTimersByTimeAsync(5_000)
     await settle()
 
-    expect(sockets.length).toBe(attempts + 1)
     expect(sockets.at(-1)!.connected).toBe(true)
-    expect(chat.find('.bridle__banner--error').exists()).toBe(false)
+    expect(chat.find('.bridle__banner').exists()).toBe(false)
   })
 
-  it("takes the integrator's wording", async () => {
+  it('tries at once when the browser reports the network is back', async () => {
     valid.add('tok')
     hub.network = () => 'websocket error'
-    const chat = mountChat({ token: 'tok', connectionErrorLabel: 'Chat is unavailable on this network.' })
+    const chat = mountChat({ token: 'tok' })
     await settle()
 
-    expect(chat.find('.bridle__banner--error').text()).toContain('Chat is unavailable on this network.')
+    hub.network = undefined
+    window.dispatchEvent(new Event('online'))
+    await flush(30)
+
+    expect(sockets.at(-1)!.connected).toBe(true)
+    expect(chat.find('.bridle__banner').exists()).toBe(false)
+  })
+
+  it("takes the integrator's wording for the strip and the button", async () => {
+    valid.add('tok')
+    hub.network = () => 'websocket error'
+    const chat = mountChat({ token: 'tok', reconnectingLabel: 'Trying to reach the assistant…', reloadLabel: 'Reload' })
+    await vi.advanceTimersByTimeAsync(35_000)
+    await flush(10)
+
+    const strip = chat.find('.bridle__banner--muted')
+    expect(strip.text()).toContain('Trying to reach the assistant…')
+    expect(strip.find('button').text()).toBe('Reload')
+  })
+})
+
+describe('BridleChat refused because of how the embed is set up', () => {
+  it('stays red and does not pretend to reconnect', async () => {
+    hub.check = () => 'ORIGIN_NOT_ALLOWED'
+    const chat = mountChat({ token: 'tok' })
+    await settle()
+    await vi.advanceTimersByTimeAsync(60_000)
+
+    expect(chat.find('.bridle__banner--error').text()).toContain("isn't whitelisted")
+    expect(chat.find('.bridle__banner--muted').exists()).toBe(false)
+    expect(sockets.at(-1)!.attempts).toBe(1)
   })
 })

@@ -29,6 +29,8 @@ export class FakeSocket {
   readonly handshakes: AuthPayload[] = []
   readonly sent: unknown[] = []
   connected = false
+  /** Every `connect()`, whether or not it got as far as a handshake. */
+  attempts = 0
   private handlers = new Map<string, Handler[]>()
 
   constructor(
@@ -53,6 +55,7 @@ export class FakeSocket {
   }
 
   connect(): this {
+    this.attempts++
     const refused = hub.network?.()
     if (refused) {
       this.trigger('connect_error', new Error(refused))
@@ -82,11 +85,13 @@ export class FakeSocket {
     return this
   }
 
-  /** Transport loss (network drop, sleep): socket.io reconnects by itself. */
+  /**
+   * Transport loss (network drop, sleep). The client runs with socket.io's
+   * own reconnection off, so nothing reconnects until it calls `connect()`.
+   */
   drop(): void {
     this.connected = false
     this.trigger('disconnect', 'transport close')
-    this.connect()
   }
 
   trigger(event: string, ...args: unknown[]): void {

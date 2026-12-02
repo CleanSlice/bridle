@@ -7,6 +7,7 @@ import {
   BridleAuthError,
   isTokenRejection,
   DEFAULT_CAPABILITIES,
+  REFRESH_AFTER_FAILED_ATTEMPTS,
 } from './client'
 import { TokenSource } from './token'
 import type {
@@ -171,17 +172,16 @@ const props = withDefaults(
      * the reasoning entirely and show answers only.
      */
     thinkingLabel?: string
-    /** Banner text when the hub no longer accepts the visitor's token and renewing it failed. */
-    sessionExpiredLabel?: string
-    /** Banner button that asks for a new token and reconnects. */
-    reconnectLabel?: string
     /**
-     * Banner button that reloads the page: next to an expired static token,
-     * which only a reload can replace, and next to a connection failure.
+     * Text of the grey strip shown while the widget is finding its way back to
+     * the hub (network lost, hub restarting, session to be renewed).
+     */
+    reconnectingLabel?: string
+    /**
+     * Button that reloads the page. It joins the strip once three reconnect
+     * attempts have failed; the widget keeps trying underneath.
      */
     reloadLabel?: string
-    /** Banner text when the hub cannot be reached at all (network, proxy, hub down). */
-    connectionErrorLabel?: string
   }>(),
   {
     title: 'Agent Chat',
@@ -193,10 +193,8 @@ const props = withDefaults(
     theme: 'default',
     colorMode: 'auto',
     thinkingLabel: 'Work log',
-    sessionExpiredLabel: 'Your session has expired.',
-    reconnectLabel: 'Reconnect',
-    reloadLabel: 'Reload the page',
-    connectionErrorLabel: 'There is an issue connecting to the service. Please refresh the page.',
+    reconnectingLabel: 'Reconnecting…',
+    reloadLabel: 'Refresh',
   },
 )
 
@@ -218,14 +216,16 @@ const messages = ref<IBridleMessage[]>([])
 const isConnected = ref(false)
 const isTyping = ref(false)
 const connectionError = ref<BridleAuthError | Error | null>(null)
-// What the error banner actually renders. The hub often rejects the very
-// first handshake (host page's auth token arrives a beat after mount), then
-// the automatic reconnect succeeds — a raw `connectionError` would flash the
-// red banner for ~1s on every load. Only surface an error still standing
-// after ERROR_SETTLE_MS; until then the header shows a spinner instead of
-// the red dot. Must stay BELOW socket.io's reconnectionDelay (2000ms) or
-// each retry's fresh error would reset the timer and a genuine failure
-// would never surface.
+// `connectionError` is only ever a refusal no retry can fix (origin not
+// whitelisted, no agent id, no token for a private agent): how the embed is
+// set up. Everything else, from a lost network to an expired session, is an
+// outage the client works its way out of, tracked in `reconnecting`.
+//
+// What the banner actually renders. The hub often rejects the very first
+// handshake (host page's auth token arrives a beat after mount), then the
+// connection with the token succeeds, and a raw state would flash a banner
+// for ~1s on every load. Only surface what is still standing after
+// ERROR_SETTLE_MS; until then the header shows a spinner.
 const ERROR_SETTLE_MS = 1500
 const displayedError = ref<BridleAuthError | Error | null>(null)
 let errorSettleTimer: ReturnType<typeof setTimeout> | null = null
@@ -244,6 +244,33 @@ watch(connectionError, (err) => {
     displayedError.value = connectionError.value
   }, ERROR_SETTLE_MS)
 })
+// Set while the client is working its way back to the hub; null once the hub
+// has welcomed it. `failedAttempts` decides when the strip offers a reload.
+const reconnecting = ref<{ failedAttempts: number } | null>(null)
+const showReconnecting = ref(false)
+let reconnectSettleTimer: ReturnType<typeof setTimeout> | null = null
+watch(
+  () => reconnecting.value !== null,
+  (lost) => {
+    if (reconnectSettleTimer) {
+      clearTimeout(reconnectSettleTimer)
+      reconnectSettleTimer = null
+    }
+    if (!lost) {
+      showReconnecting.value = false
+      return
+    }
+    reconnectSettleTimer = setTimeout(() => {
+      reconnectSettleTimer = null
+      showReconnecting.value = reconnecting.value !== null
+    }, ERROR_SETTLE_MS)
+  },
+)
+const offerRefresh = computed(
+  () => (reconnecting.value?.failedAttempts ?? 0) >= REFRESH_AFTER_FAILED_ATTEMPTS,
+)
+// `token-expired` once per outage, not once per retry.
+let tokenExpiredTold = false
 const imagesEnabled = computed(() => coerceBoolTrue(props.enableImages))
 /**
  * With pictures off the picker has nothing left to offer, unless the
@@ -509,6 +536,12 @@ async function connect(): Promise<void> {
   const gen = ++connectGen
   const owner = buildClient()
   client = owner
+  reconnecting.value = null
+  tokenExpiredTold = false
+  client.on('reconnecting', ({ failedAttempts }) => {
+    if (gen !== connectGen) return
+    reconnecting.value = { failedAttempts }
+  })
   client.on('open', () => {
     if (gen !== connectGen) return
     isConnected.value = true
@@ -521,14 +554,21 @@ async function connect(): Promise<void> {
   })
   client.on('error', (err) => {
     if (gen !== connectGen) return
-    connectionError.value = err
     emit('error', err)
+    // Only a refusal the client will not retry gets the red banner; the rest
+    // is covered by the reconnecting strip.
+    if (isRefusedForGood(err)) connectionError.value = err
     // Renewal is the client's job when there is a provider; a rejection that
     // still reaches here with a static token is the host's cue to push one.
-    if (isSessionExpired(err) && !canRenewToken.value) emit('token-expired')
+    if (isSessionExpired(err) && !canRenewToken.value && !tokenExpiredTold) {
+      tokenExpiredTold = true
+      emit('token-expired')
+    }
   })
   client.on('welcome', ({ clientId }) => {
     if (gen !== connectGen) return
+    reconnecting.value = null
+    tokenExpiredTold = false
     flushOutbox(owner)
     // Hub assigns clientId from JWT sub (or 'admin' for admin tokens) and
     // the runtime persists the transcript at `bridle:<clientId>.jsonl`.
@@ -584,34 +624,14 @@ function isSessionExpired(err: unknown): boolean {
 }
 
 /**
- * Banner action for an expired session. With a provider: force a new token and
- * reconnect. With a static token: ask the host again via `token-expired` — its
- * `setToken()` reconnects through the token watcher.
+ * A hub refusal the client does not retry: the embed is set up wrong. Mirrors
+ * `BridleClient`'s own rule: a token rejection is retried, and so is a
+ * missing token when a provider exists and merely failed this time.
  */
-async function reconnectSession(): Promise<void> {
-  if (!canRenewToken.value) {
-    emit('token-expired')
-    return
-  }
-  try {
-    await tokens.get({ force: true })
-  } catch (err) {
-    connectionError.value = err instanceof Error ? err : new Error(String(err))
-    return
-  }
-  connectionError.value = null
-  await connect()
-}
-
-/**
- * Banner action when the hub could not be reached: start over with a new
- * socket, keeping the conversation on screen. socket.io keeps retrying on its
- * own; this is for the visitor who has just fixed their network and does not
- * want to wait, and it also restarts a client that gave up.
- */
-function retryConnection(): void {
-  connectionError.value = null
-  if (props.apiUrl && props.agentId) void connect()
+function isRefusedForGood(err: unknown): err is BridleAuthError {
+  if (!(err instanceof BridleAuthError)) return false
+  if (isTokenRejection(err.code)) return false
+  return !(err.code === 'MISSING_TOKEN' && canRenewToken.value)
 }
 
 /** A new credential for the same visitor: reconnect, keep the conversation on screen. */
@@ -619,6 +639,11 @@ function applyToken(token: string): void {
   tokens.set(token)
   connectionError.value = null
   if (props.apiUrl && props.agentId) void connect()
+}
+
+/** The browser says the network is back: do not sit out the rest of the wait. */
+function onOnline(): void {
+  client?.retryNow()
 }
 
 function reloadPage(): void {
@@ -1339,6 +1364,7 @@ onMounted(async () => {
     document.addEventListener('click', onDocClick)
     document.addEventListener('keydown', onDocKeydown)
   }
+  if (typeof window !== 'undefined') window.addEventListener('online', onOnline)
   if (!props.apiUrl || !props.agentId) return
   await connect()
 })
@@ -1350,6 +1376,11 @@ onBeforeUnmount(() => {
     clearTimeout(errorSettleTimer)
     errorSettleTimer = null
   }
+  if (reconnectSettleTimer) {
+    clearTimeout(reconnectSettleTimer)
+    reconnectSettleTimer = null
+  }
+  if (typeof window !== 'undefined') window.removeEventListener('online', onOnline)
   if (typeof document !== 'undefined') {
     document.removeEventListener('click', onDocClick)
     document.removeEventListener('keydown', onDocKeydown)
@@ -1495,42 +1526,28 @@ defineExpose({
         <template v-else-if="(displayedError as BridleAuthError).code === 'MISSING_TOKEN'">
           Authentication required — provide a JWT via <code>data-token</code>.
         </template>
-        <template v-else-if="isSessionExpired(displayedError)">
-          {{ sessionExpiredLabel }}
-          <span class="bridle__banner-actions">
-            <button type="button" class="bridle__banner-action" @click="reconnectSession">
-              {{ reconnectLabel }}
-            </button>
-            <button
-              v-if="!canRenewToken"
-              type="button"
-              class="bridle__banner-action"
-              @click="reloadPage"
-            >
-              {{ reloadLabel }}
-            </button>
-          </span>
-        </template>
         <template v-else-if="(displayedError as BridleAuthError).code === 'MISSING_AGENT_ID'">
           Missing <code>agent-id</code> on the embed script.
         </template>
-        <template v-else-if="displayedError instanceof BridleAuthError">
+        <template v-else>
           Connection error
         </template>
-        <!-- Anything else never reached the hub: a transport failure, or a
-             token provider that threw. The raw message ("websocket error")
-             tells a visitor nothing, so it stays in the `error` event. -->
-        <template v-else>
-          {{ connectionErrorLabel }}
-          <span class="bridle__banner-actions">
-            <button type="button" class="bridle__banner-action" @click="retryConnection">
-              {{ reconnectLabel }}
-            </button>
-            <button type="button" class="bridle__banner-action" @click="reloadPage">
-              {{ reloadLabel }}
-            </button>
-          </span>
-        </template>
+      </div>
+      <!-- Lost the hub and trying again: 5 s, 10 s, 20 s, then every 30 s.
+           The raw reason ("websocket error", TOKEN_EXPIRED) tells a visitor
+           nothing, so it stays in the `error` event. After three failed
+           attempts the strip offers a reload; the attempts go on. -->
+      <div
+        v-else-if="showReconnecting"
+        class="bridle__banner bridle__banner--muted"
+        role="status"
+      >
+        {{ reconnectingLabel }}
+        <span v-if="offerRefresh" class="bridle__banner-actions">
+          <button type="button" class="bridle__banner-action" @click="reloadPage">
+            {{ reloadLabel }}
+          </button>
+        </span>
       </div>
 
       <div ref="scrollEl" class="bridle__messages">
@@ -2251,6 +2268,20 @@ defineExpose({
   background: var(--bridle-error-bg);
   color: var(--bridle-error-fg);
   border-bottom-color: var(--bridle-error-border);
+}
+.bridle__banner--muted {
+  /* Status on the left, the way out on the right: one line, never crowded. */
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: rgba(107, 114, 128, 0.12);
+  background: color-mix(in srgb, var(--bridle-muted) 14%, var(--bridle-bg));
+  color: var(--bridle-muted);
+}
+.bridle__banner--muted .bridle__banner-actions {
+  margin-left: 0;
+  flex-shrink: 0;
 }
 .bridle__banner-actions {
   display: inline-flex;
