@@ -2270,9 +2270,18 @@ defineExpose({
   border-bottom-color: var(--bridle-error-border);
 }
 .bridle__banner--muted {
+  /* Status on the left, the way out on the right: one line, never crowded. */
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   background: rgba(107, 114, 128, 0.12);
   background: color-mix(in srgb, var(--bridle-muted) 14%, var(--bridle-bg));
   color: var(--bridle-muted);
+}
+.bridle__banner--muted .bridle__banner-actions {
+  margin-left: 0;
+  flex-shrink: 0;
 }
 .bridle__banner-actions {
   display: inline-flex;
