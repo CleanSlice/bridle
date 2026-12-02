@@ -2,7 +2,13 @@ import { defineCustomElement } from 'vue'
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore — Vite resolves .ce.vue, tsc dts pass doesn't know about it
 import BridleChat from './BridleChat.ce.vue'
-import { BridleClient, BridleAuthError } from './client'
+import {
+  BridleClient,
+  BridleAuthError,
+  RECONNECT_DELAYS_MS,
+  RECONNECT_STEADY_MS,
+  REFRESH_AFTER_FAILED_ATTEMPTS,
+} from './client'
 import type { IBridleInitOptions, IBridleInstance, IBridleMessage } from './types'
 
 // Capture the script tag synchronously at module load — `document.currentScript`
@@ -136,10 +142,8 @@ function init(opts: IBridleInitOptions): IBridleInstance {
 
   applyThemeVars(el, opts.themeVars)
 
-  if (opts.sessionExpiredLabel) el.setAttribute('session-expired-label', opts.sessionExpiredLabel)
-  if (opts.reconnectLabel) el.setAttribute('reconnect-label', opts.reconnectLabel)
+  if (opts.reconnectingLabel) el.setAttribute('reconnecting-label', opts.reconnectingLabel)
   if (opts.reloadLabel) el.setAttribute('reload-label', opts.reloadLabel)
-  if (opts.connectionErrorLabel) el.setAttribute('connection-error-label', opts.connectionErrorLabel)
 
   // A static token goes into the observable `token` attribute; setting it
   // again later (`setToken`) reconnects with the new one. A function is kept
@@ -247,10 +251,8 @@ function autoMount(): void {
     emptyTitle: ds.emptyTitle,
     emptySubtitle: ds.emptySubtitle,
     thinkingLabel: ds.thinkingLabel,
-    sessionExpiredLabel: ds.sessionExpiredLabel,
-    reconnectLabel: ds.reconnectLabel,
+    reconnectingLabel: ds.reconnectingLabel,
     reloadLabel: ds.reloadLabel,
-    connectionErrorLabel: ds.connectionErrorLabel,
     suggestions: ds.suggestions ? parseSuggestionsAttr(ds.suggestions) : undefined,
     customCss: ds.customCss,
     stylesheets,
@@ -279,7 +281,15 @@ if (typeof window !== 'undefined') {
   }
 }
 
-export { init, BridleClient, BridleAuthError }
+export {
+  init,
+  BridleClient,
+  BridleAuthError,
+  RECONNECT_DELAYS_MS,
+  RECONNECT_STEADY_MS,
+  REFRESH_AFTER_FAILED_ATTEMPTS,
+}
+export type { IBridleReconnecting } from './client'
 export type {
   BridlePart,
   IBridleMessage,
